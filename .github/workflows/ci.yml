@@ -46,6 +46,11 @@ jobs:
           JOURNAL_CLI: ${{ github.workspace }}/swift/.build/release/journal-cli
         run: tests/test_write.sh
 
+      - name: Multiple location fixtures (Swift only)
+        env:
+          JOURNAL_CLI: ${{ github.workspace }}/swift/.build/release/journal-cli
+        run: python3 tests/test_multiple_locations.py -v
+
   test-reference:
     name: Test (Python reference) ${{ matrix.tz }}
     runs-on: macos-15
