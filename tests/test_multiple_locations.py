@@ -73,6 +73,73 @@ class Locations(unittest.TestCase):
         self.assertEqual(self.sql(entry_query, (pk,)), before)
         self.assertEqual(self.sql("select ZISUPLOADEDTOCLOUD from ZJOURNALENTRYMO where Z_PK=?", (pk,)), [(0,)])
 
+    def test_refuses_corrupt_ordering_before_creating_map(self):
+        pk = self.write("--body", "Existing fixture")
+        valid = "855c717e-507b-42c4-9f16-958ea88cd985"
+        other = "c9642779-e01a-4ab8-9edc-c01447dbeeb4"
+        blobs = ["[]", b"{", b"{}", b"null", json.dumps([valid]).encode(),
+                 json.dumps(["not-uuid", 0]).encode(),
+                 json.dumps([valid, True]).encode(),
+                 json.dumps([valid, -1]).encode(),
+                 json.dumps([valid, 0.5]).encode(),
+                 json.dumps([valid, 2**63-1]).encode(),
+                 json.dumps([valid, 2**63-2]).encode(),
+                 json.dumps([valid, 0, valid.upper(), 1]).encode(),
+                 json.dumps([valid, 0, other, 0]).encode()]
+        for blob in blobs:
+            with self.subTest(blob=blob):
+                self.sql("update ZJOURNALENTRYMO set ZASSETORDERING=? where Z_PK=?", (blob, pk))
+                before = self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,))
+                for dry in [[], ["--dry-run"]]:
+                    self.cli("edit", pk, "--add-location", "1,2,Pin", *dry, ok=False)
+                    self.assertEqual(self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,)), before)
+                    self.assertEqual(self.sql("select * from ZJOURNALENTRYASSETMO where ZENTRY=?", (pk,)), [])
+        # A genuine, already ordered link is retained while a new map is appended.
+        self.sql("update ZJOURNALENTRYMO set ZASSETORDERING=NULL where Z_PK=?", (pk,))
+        self.cli("edit", pk, "--add-link", "https://example.com")
+        ordering = json.loads(self.sql("select ZASSETORDERING from ZJOURNALENTRYMO where Z_PK=?", (pk,))[0][0])
+        self.cli("edit", pk, "--add-location", "1,2,Pin")
+        updated = json.loads(self.sql("select ZASSETORDERING from ZJOURNALENTRYMO where Z_PK=?", (pk,))[0][0])
+        self.assertEqual(updated[:len(ordering)], ordering)
+        self.assertEqual(len(updated), len(ordering)+2)
+        self.assertEqual(updated[-1], ordering[-1]+1)
+
+    def test_refuses_invalid_map_identity_and_boolean_coordinates(self):
+        pk = self.write("--lat", "1", "--lon", "2")
+        asset_pk, asset_id, parent_id, blob = self.sql(
+            "select Z_PK,ZID,ZPARENTID,ZASSETMETADATA from ZJOURNALENTRYASSETMO where ZENTRY=?", (pk,)
+        )[0]
+        bad_meta = json.loads(blob[1:])
+        bad_meta["visitsData"][0]["latitude"] = True
+        malformed = [
+            (b"x", parent_id, blob),
+            (asset_id, b"y"*16, blob),
+            (asset_id, None, blob),
+            (parent_id, parent_id, blob),
+            (asset_id, parent_id, b"\x01"+json.dumps(bad_meta).encode()),
+        ]
+        before = self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,))
+        for identity, parent, meta in malformed:
+            self.sql("update ZJOURNALENTRYASSETMO set ZID=?,ZPARENTID=?,ZASSETMETADATA=? where Z_PK=?",
+                     (identity, parent, meta, asset_pk))
+            snapshot = self.sql("select * from ZJOURNALENTRYASSETMO where ZENTRY=?", (pk,))
+            for dry in [[], ["--dry-run"]]:
+                self.cli("edit", pk, "--add-location", "3,4,Pin", *dry, ok=False)
+                self.assertEqual(self.sql("select * from ZJOURNALENTRYASSETMO where ZENTRY=?", (pk,)), snapshot)
+            self.assertEqual(self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,)), before)
+
+    def test_refuses_duplicate_map_uuid(self):
+        pk = self.write("--lat", "1", "--lon", "2")
+        other = self.write("--lat", "3", "--lon", "4")
+        identity = self.sql("select ZID from ZJOURNALENTRYASSETMO where ZENTRY=?", (pk,))[0][0]
+        self.sql("update ZJOURNALENTRYASSETMO set ZID=? where ZENTRY=?", (identity, other))
+        before = self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,))
+        assets = self.sql("select * from ZJOURNALENTRYASSETMO where ZENTRY in (?,?) order by Z_PK", (pk, other))
+        for dry in [[], ["--dry-run"]]:
+            self.cli("edit", pk, "--add-location", "3,4,Pin", *dry, ok=False)
+            self.assertEqual(self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,)), before)
+            self.assertEqual(self.sql("select * from ZJOURNALENTRYASSETMO where ZENTRY in (?,?) order by Z_PK", (pk, other)), assets)
+
     def test_refuses_invalid_or_ambiguous_without_any_change(self):
         pk = self.write("--lat", "1", "--lon", "2")
         before = self.sql("select * from ZJOURNALENTRYMO where Z_PK=?", (pk,))

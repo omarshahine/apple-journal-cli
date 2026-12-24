@@ -1,5 +1,6 @@
 // WriteCommands.swift — write, edit, delete, restore, empty, sandbox.
 import Foundation
+import CoreFoundation
 
 // Journal stores entry text as RTF and renders its formatting, so callers
 // that already have styled text can hand it over verbatim instead of having
@@ -123,12 +124,41 @@ private struct ExistingLocationMap {
     let visits: [[String: Any]]
 }
 
+/// Foundation bridges JSON booleans through NSNumber; they are not coordinates
+/// or ordering indices, even when they can be cast to Double or Int.
+private func jsonNumber(_ value: Any?) -> NSNumber? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    return n
+}
+
+/// The legacy ordering helper treats unreadable blobs as empty. Validate before
+/// it can rewrite existing order, including its final index increment.
+private func validateLocationOrdering(_ raw: Any?, adding count: Int) {
+    guard let raw = raw else { return } // SQL NULL: no stored ordering
+    guard let blob = raw as? Data,
+          let pairs = (try? JSONSerialization.jsonObject(with: blob)) as? [Any],
+          pairs.count.isMultiple(of: 2) else {
+        die("cannot safely append locations: invalid asset ordering")
+    }
+    var ids: Set<UUID> = []
+    var indices: Set<Int> = []
+    for i in stride(from: 0, to: pairs.count, by: 2) {
+        guard let string = pairs[i] as? String, let id = UUID(uuidString: string),
+              ids.insert(id).inserted,
+              let number = jsonNumber(pairs[i + 1]), let position = number as? Int,
+              position >= 0, position <= Int.max - count - 1,
+              indices.insert(position).inserted else {
+            die("cannot safely append locations: invalid asset ordering pair")
+        }
+    }
+}
+
 /// Only the reader/writer's known inline version 1, revision 2 representation
 /// is eligible. Do not interpret a generic map or overwrite an external-storage
 /// reference. Preserve the existing asset's identity and unknown JSON fields.
-private func appendableLocationMap(_ db: DB, entryPK: Int64) -> ExistingLocationMap? {
+private func appendableLocationMap(_ db: DB, entryPK: Int64, entryID: Data) -> ExistingLocationMap? {
     let rows = db.query("""
-        select Z_PK, ZASSETTYPE, ZASSETMETADATA, ZISHIDDEN, ZISUNDOABLYDELETED,
+        select Z_PK, ZID, ZPARENTID, ZASSETTYPE, ZASSETMETADATA, ZISHIDDEN, ZISUNDOABLYDELETED,
                ZISFULLYREMOVED, ZISREMOVEDFROMCLOUD, ZISBEINGEDITED
         from ZJOURNALENTRYASSETMO
         where ZENTRY=? and ZASSETTYPE in ('multiPinMap','genericMap')
@@ -136,14 +166,17 @@ private func appendableLocationMap(_ db: DB, entryPK: Int64) -> ExistingLocation
     if rows.isEmpty { return nil }
     guard rows.count == 1, let row = rows.first, let pk = row.i("Z_PK"),
           row.s("ZASSETTYPE") == "multiPinMap",
+          let assetID = row.b("ZID"), uString(assetID) != nil,
+          assetID != entryID, row.b("ZPARENTID") == entryID,
+          db.query("select Z_PK from ZJOURNALENTRYASSETMO where ZID=?", [assetID]).count == 1,
           !["ZISHIDDEN", "ZISUNDOABLYDELETED", "ZISFULLYREMOVED", "ZISREMOVEDFROMCLOUD",
             "ZISBEINGEDITED"].contains(where: { row.flag($0) }),
           let blob = row.b("ZASSETMETADATA"), blob.first == 0x01,
-          let metadata = parseMeta(blob), metadata["revision"] as? Int == 2,
+          let metadata = parseMeta(blob), jsonNumber(metadata["revision"]).flatMap({ $0 as? Int }) == 2,
           let visits = metadata["visitsData"] as? [[String: Any]], !visits.isEmpty,
           visits.allSatisfy({ visit in
-              guard let lat = visit["latitude"] as? Double,
-                    let lon = visit["longitude"] as? Double else { return false }
+              guard let lat = jsonNumber(visit["latitude"])?.doubleValue,
+                    let lon = jsonNumber(visit["longitude"])?.doubleValue else { return false }
               return lat.isFinite && lon.isFinite && (-90...90).contains(lat) && (-180...180).contains(lon)
           }) else {
         die("cannot safely append to this map; use Journal.app to edit its locations")
@@ -389,7 +422,7 @@ func cmdEdit(_ a: Args) {
     func validate(_ db: DB) -> (row: [String: Any], moves: [JournalRow],
                                 adds: [JournalRow], removes: [JournalRow], map: ExistingLocationMap?) {
         guard let row = db.one("""
-            select Z_PK, ZID, ZMERGEABLEATTRIBUTES, ZISFULLYREMOVED, ZISREMOVEDFROMCLOUD, ZRECENTLYDELETED from ZJOURNALENTRYMO where Z_PK=?
+            select Z_PK, ZID, ZMERGEABLEATTRIBUTES, ZASSETORDERING, ZISFULLYREMOVED, ZISREMOVEDFROMCLOUD, ZRECENTLYDELETED from ZJOURNALENTRYMO where Z_PK=?
             """, [pk]) else { die("no entry with id \(pk)") }
         if touchesText, row.b("ZMERGEABLEATTRIBUTES") != nil, !a.has("--force") {
             die("entry \(pk) carries a ZMERGEABLEATTRIBUTES CRDT (Journal's merge copy\n"
@@ -430,10 +463,12 @@ func cmdEdit(_ a: Args) {
                 .contains(where: { row.flag($0) }) else {
                 die("cannot append locations to a removed or deleted entry")
             }
-            guard uString(row.b("ZID")) != nil else {
+            guard let entryID = row.b("ZID"), uString(entryID) != nil else {
                 die("cannot append locations: entry has no valid UUID")
             }
-            map = appendableLocationMap(db, entryPK: pk)
+            map = appendableLocationMap(db, entryPK: pk, entryID: entryID)
+            let additions = media.count + (addLink == nil ? 0 : 1) + (map == nil ? 1 : 0)
+            validateLocationOrdering(row["ZASSETORDERING"], adding: additions)
             if map != nil, a.has("--location-presentation") {
                 die("--add-location preserves an existing map’s presentation; omit --location-presentation")
             }
