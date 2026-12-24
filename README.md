@@ -122,6 +122,8 @@ journal-cli sync-journals --journal "Travel"
 ```sh
 journal-cli edit 103 --live --body "Rewritten." --title "New title"
 journal-cli edit 103 --live --lat 47.6 --lon -122.3 --place Home   # set/replace pin
+# Multiple pin editing (candidate; use an isolated sandbox database for validation)
+journal-cli --db /path/to/sandbox/moments.sqlite edit 103 --add-location "37.8199,-122.4783,Golden Gate Bridge" --add-location "47.62,-122.35,Seattle, WA"
 journal-cli edit 103 --live --add-media c.heic --add-link https://example.org
 journal-cli edit 103 --live --remove-media 700                     # ids shown by `show`
 journal-cli edit 103 --live --clear-location --no-bookmark
