@@ -26,11 +26,13 @@ WRITE (guarded: --live required against the real store; auto-backup first)
             [--media PATH...] [--live-photo IMAGE VIDEO] [--no-resize]
             [--photos-link] [--link URL] [--link-title T]
             [--lat N --lon N] [--place P] [--city C] [--location-presentation small|large]
+            [--add-location "LAT,LON,NAME"]...
             [--journal NAME]... [--live]
   edit      <id> [--title T] [--body B] [--body-file F] [--body-rtf F] [--date D]
             [--bookmark | --no-bookmark] [--add-media PATH...] [--no-resize]
             [--photos-link] [--add-link URL] [--link-title T]
             [--lat N --lon N] [--place P] [--city C] [--location-presentation small|large]
+            [--add-location "LAT,LON,NAME"]...
             [--clear-location]
             [--remove-media ID...] [--remove-all-media]
             [--journal NAME]... | [--add-journal NAME]... [--remove-journal NAME]...
@@ -66,7 +68,7 @@ let boolFlags: Set<String> = ["--json", "--full", "--include-empty", "--bookmark
                               "--photos-link", "--no-resize"]
 let valueFlags: Set<String> = ["--limit", "--since", "--until", "--dir", "--format",
                                "--title", "--body", "--body-file", "--body-rtf", "--date",
-                               "--lat", "--lon", "--place", "--city", "--location-presentation",
+                               "--lat", "--lon", "--place", "--city", "--location-presentation", "--add-location",
                                // Journal membership is many-to-many, so these repeat. They
                                // stay value flags (one name per flag) rather than list flags,
                                // which would swallow a following positional entry id.

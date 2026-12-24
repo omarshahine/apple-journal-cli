@@ -1,5 +1,6 @@
 // WriteCommands.swift — write, edit, delete, restore, empty, sandbox.
 import Foundation
+import CoreFoundation
 
 // Journal stores entry text as RTF and renders its formatting, so callers
 // that already have styled text can hand it over verbatim instead of having
@@ -68,7 +69,7 @@ private func warnStagingJournal() {
 /// We do not author CRDTs, so "off" is not ours to write.
 private func locationSlim(_ a: Args, hasLocation: Bool) -> Int {
     guard let presentation = a.value("--location-presentation") else { return 1 }
-    guard hasLocation else { die("--location-presentation needs --lat and --lon") }
+    guard hasLocation else { die("--location-presentation needs --lat and --lon or --add-location") }
     switch presentation {
     case "small": return 1
     case "large": return 0
@@ -81,6 +82,106 @@ private func locationSlim(_ a: Args, hasLocation: Bool) -> Int {
             + "  To fix entries written that way: journal-cli repair-locations")
     default: die("--location-presentation must be small or large")
     }
+}
+
+// Repeatable explicit location arguments. Split only the first two commas so
+// names such as "Seattle, WA" survive unchanged. This is independent of the
+// existing replacement flags, whose semantics remain unchanged.
+private struct AddedLocation {
+    let lat: Double
+    let lon: Double
+    let name: String
+
+    func visit(at timestamp: Double) -> [String: Any] {
+        ["latitude": lat, "longitude": lon, "placeName": name,
+         "createdDate": cdNow(), "visitStartTime": timestamp,
+         "visitEndTime": timestamp, "horizontalAccuracy": 0,
+         "confidenceLevel": 0, "assetSource": "locationPicker"]
+    }
+}
+
+private func addedLocations(_ a: Args) -> [AddedLocation] {
+    let values = a.values("--add-location")
+    guard !values.isEmpty else { return [] }
+    guard !["--lat", "--lon", "--place", "--city", "--clear-location"].contains(where: a.has) else {
+        die("--add-location cannot be combined with location replacement or clearing flags")
+    }
+    return values.map { raw in
+        let parts = raw.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 3, let lat = Double(parts[0]), let lon = Double(parts[1]),
+              lat.isFinite, lon.isFinite, (-90...90).contains(lat), (-180...180).contains(lon),
+              !parts[2].isEmpty else {
+            die("--add-location needs LAT,LON,NAME with valid coordinates and a nonempty name")
+        }
+        return AddedLocation(lat: lat, lon: lon, name: parts[2])
+    }
+}
+
+private struct ExistingLocationMap {
+    let pk: Int64
+    let metadata: [String: Any]
+    let visits: [[String: Any]]
+}
+
+/// Foundation bridges JSON booleans through NSNumber; they are not coordinates
+/// or ordering indices, even when they can be cast to Double or Int.
+private func jsonNumber(_ value: Any?) -> NSNumber? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    return n
+}
+
+/// The legacy ordering helper treats unreadable blobs as empty. Validate before
+/// it can rewrite existing order, including its final index increment.
+private func validateLocationOrdering(_ raw: Any?, adding count: Int) {
+    guard let raw = raw else { return } // SQL NULL: no stored ordering
+    guard let blob = raw as? Data,
+          let pairs = (try? JSONSerialization.jsonObject(with: blob)) as? [Any],
+          pairs.count.isMultiple(of: 2) else {
+        die("cannot safely append locations: invalid asset ordering")
+    }
+    var ids: Set<UUID> = []
+    var indices: Set<Int> = []
+    for i in stride(from: 0, to: pairs.count, by: 2) {
+        guard let string = pairs[i] as? String, let id = UUID(uuidString: string),
+              ids.insert(id).inserted,
+              let number = jsonNumber(pairs[i + 1]), let position = number as? Int,
+              position >= 0, position <= Int.max - count - 1,
+              indices.insert(position).inserted else {
+            die("cannot safely append locations: invalid asset ordering pair")
+        }
+    }
+}
+
+/// Only the reader/writer's known inline version 1, revision 2 representation
+/// is eligible. Do not interpret a generic map or overwrite an external-storage
+/// reference. Preserve the existing asset's identity and unknown JSON fields.
+private func appendableLocationMap(_ db: DB, entryPK: Int64, entryID: Data) -> ExistingLocationMap? {
+    let rows = db.query("""
+        select Z_PK, ZID, ZPARENTID, ZASSETTYPE, ZASSETMETADATA, ZISHIDDEN, ZISUNDOABLYDELETED,
+               ZISFULLYREMOVED, ZISREMOVEDFROMCLOUD, ZISBEINGEDITED
+        from ZJOURNALENTRYASSETMO
+        where ZENTRY=? and ZASSETTYPE in ('multiPinMap','genericMap')
+        """, [entryPK])
+    if rows.isEmpty { return nil }
+    guard rows.count == 1, let row = rows.first, let pk = row.i("Z_PK"),
+          row.s("ZASSETTYPE") == "multiPinMap",
+          let assetID = row.b("ZID"), uString(assetID) != nil,
+          assetID != entryID, row.b("ZPARENTID") == entryID,
+          db.query("select Z_PK from ZJOURNALENTRYASSETMO where ZID=?", [assetID]).count == 1,
+          !["ZISHIDDEN", "ZISUNDOABLYDELETED", "ZISFULLYREMOVED", "ZISREMOVEDFROMCLOUD",
+            "ZISBEINGEDITED"].contains(where: { row.flag($0) }),
+          let blob = row.b("ZASSETMETADATA"), blob.first == 0x01,
+          let metadata = parseMeta(blob), jsonNumber(metadata["revision"]).flatMap({ $0 as? Int }) == 2,
+          let visits = metadata["visitsData"] as? [[String: Any]], !visits.isEmpty,
+          visits.allSatisfy({ visit in
+              guard let lat = jsonNumber(visit["latitude"])?.doubleValue,
+                    let lon = jsonNumber(visit["longitude"])?.doubleValue else { return false }
+              return lat.isFinite && lon.isFinite && (-90...90).contains(lat) && (-180...180).contains(lon)
+          }) else {
+        die("cannot safely append to this map; use Journal.app to edit its locations")
+    }
+    return ExistingLocationMap(pk: pk, metadata: metadata, visits: visits)
 }
 
 // Render Markdown the way `write --markdown` would, without touching a store.
@@ -122,13 +223,14 @@ func cmdWrite(_ a: Args) {
     let lat = a.double("--lat"), lon = a.double("--lon")
     let hasLoc = lat != nil || lon != nil
     if hasLoc && (lat == nil || lon == nil) { die("--lat and --lon must be given together") }
-    let locationSlim = locationSlim(a, hasLocation: hasLoc)
+    let locations = addedLocations(a)
+    let locationSlim = locationSlim(a, hasLocation: hasLoc || !locations.isEmpty)
     let link = a.value("--link")
     let hasText = !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let title = a.value("--title").map { a.has("--markdown") ? markdownToInlinePlain($0) : $0 }
     let hasTitle = !(title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    if !hasText && !hasTitle && media.isEmpty && lp == nil && !hasLoc && link == nil {
-        die("nothing to write (need --title, --body/--body-file/stdin, --media, --live-photo, --link, or --lat/--lon)")
+    if !hasText && !hasTitle && media.isEmpty && lp == nil && !hasLoc && locations.isEmpty && link == nil {
+        die("nothing to write (need --title, --body/--body-file/stdin, --media, --live-photo, --link, --lat/--lon, or --add-location)")
     }
 
     let when = a.value("--date").map(parseDate) ?? Date()
@@ -143,6 +245,7 @@ func cmdWrite(_ a: Args) {
         if lp != nil { bits.append("1 live photo") }
         if link != nil { bits.append("1 link") }
         if hasLoc { bits.append(String(format: "location %.5f,%.5f", lat!, lon!)) }
+        if !locations.isEmpty { bits.append("\(locations.count) locations") }
         // Resolve the journals as the real write would, so an unknown one fails here too.
         let journals = a.values("--journal") + a.values("--add-journal")
         if !journals.isEmpty {
@@ -229,6 +332,13 @@ func cmdWrite(_ a: Args) {
                                    slim: locationSlim)
             ordering.append(au)
         }
+        if !locations.isEmpty {
+            let (_, au) = addAsset(db, entryPK: pk, entryUUID: entryUUID,
+                                   type: "multiPinMap", source: "locationPicker",
+                                   metadata: ["revision": 2, "visitsData": locations.map { $0.visit(at: ts) }],
+                                   slim: locationSlim)
+            ordering.append(au)
+        }
         if !ordering.isEmpty { orderingAppend(db, pk, ordering) }
 
         // Journal membership is many-to-many in Z_5JOURNALS, and the app shows an entry
@@ -277,7 +387,8 @@ func cmdEdit(_ a: Args) {
     let lat = a.double("--lat"), lon = a.double("--lon")
     let hasLoc = lat != nil || lon != nil
     if hasLoc && (lat == nil || lon == nil) { die("--lat and --lon must be given together") }
-    let locationSlim = locationSlim(a, hasLocation: hasLoc)
+    let locations = addedLocations(a)
+    let locationSlim = locationSlim(a, hasLocation: hasLoc || !locations.isEmpty)
     let bookmark: Bool? = a.has("--bookmark") ? true : (a.has("--no-bookmark") ? false : nil)
     let touchesText = body != nil || title != nil
     // Every id must parse: dropping a bad one would apply the rest of the edit
@@ -290,7 +401,7 @@ func cmdEdit(_ a: Args) {
     let newDate: Double? = a.value("--date").map { cd(parseDate($0)) }
     let addLink = a.value("--add-link")
 
-    if !(touchesText || !media.isEmpty || hasLoc || a.has("--clear-location")
+    if !(touchesText || !media.isEmpty || hasLoc || !locations.isEmpty || a.has("--clear-location")
          || !removeMedia.isEmpty || a.has("--remove-all-media") || addLink != nil
          || a.has("--journal") || a.has("--add-journal") || a.has("--remove-journal")
          || a.value("--date") != nil || bookmark != nil) {
@@ -309,9 +420,9 @@ func cmdEdit(_ a: Args) {
     // it against a snapshot; the real edit runs it inside its transaction
     // before changing anything, so a refusal never leaves a half-applied edit.
     func validate(_ db: DB) -> (row: [String: Any], moves: [JournalRow],
-                                adds: [JournalRow], removes: [JournalRow]) {
+                                adds: [JournalRow], removes: [JournalRow], map: ExistingLocationMap?) {
         guard let row = db.one("""
-            select Z_PK, ZID, ZMERGEABLEATTRIBUTES from ZJOURNALENTRYMO where Z_PK=?
+            select Z_PK, ZID, ZMERGEABLEATTRIBUTES, ZASSETORDERING, ZISFULLYREMOVED, ZISREMOVEDFROMCLOUD, ZRECENTLYDELETED from ZJOURNALENTRYMO where Z_PK=?
             """, [pk]) else { die("no entry with id \(pk)") }
         if touchesText, row.b("ZMERGEABLEATTRIBUTES") != nil, !a.has("--force") {
             die("entry \(pk) carries a ZMERGEABLEATTRIBUTES CRDT (Journal's merge copy\n"
@@ -346,7 +457,23 @@ func cmdEdit(_ a: Args) {
             die("the default journal holds every entry that is in no other journal; "
                 + "there is no membership to add")
         }
-        return (row, moves, adds, removes)
+        var map: ExistingLocationMap? = nil
+        if !locations.isEmpty {
+            guard !["ZISFULLYREMOVED", "ZISREMOVEDFROMCLOUD", "ZRECENTLYDELETED"]
+                .contains(where: { row.flag($0) }) else {
+                die("cannot append locations to a removed or deleted entry")
+            }
+            guard let entryID = row.b("ZID"), uString(entryID) != nil else {
+                die("cannot append locations: entry has no valid UUID")
+            }
+            map = appendableLocationMap(db, entryPK: pk, entryID: entryID)
+            let additions = media.count + (addLink == nil ? 0 : 1) + (map == nil ? 1 : 0)
+            validateLocationOrdering(row["ZASSETORDERING"], adding: additions)
+            if map != nil, a.has("--location-presentation") {
+                die("--add-location preserves an existing map’s presentation; omit --location-presentation")
+            }
+        }
+        return (row, moves, adds, removes, map)
     }
 
     if a.has("--dry-run") {
@@ -357,7 +484,7 @@ func cmdEdit(_ a: Args) {
     var removed = 0
     var staged = false
     withLive(allowLiveDefault: a.has("--live"), acceptRisk: a.has("--accept-risk")) { db in
-        let (row, moves, adds, removes) = validate(db)
+        let (row, moves, adds, removes, map) = validate(db)
         let entryUUID = uString(row.b("ZID"))
 
         var sets: [String] = []
@@ -446,6 +573,25 @@ func cmdEdit(_ a: Args) {
                                    slim: locationSlim)
             added.append(au)
         }
+        if !locations.isEmpty {
+            let ets = db.one("select ZENTRYDATE from ZJOURNALENTRYMO where Z_PK=?", [pk])?
+                .d("ZENTRYDATE") ?? cdNow()
+            let visits = locations.map { $0.visit(at: ets) }
+            if let map = map {
+                var metadata = map.metadata
+                metadata["visitsData"] = map.visits + visits
+                db.exec("""
+                    update ZJOURNALENTRYASSETMO
+                    set ZASSETMETADATA=?, ZISUPLOADEDTOCLOUD=0 where Z_PK=?
+                    """, [metaBlob(metadata), map.pk])
+            } else {
+                let (_, au) = addAsset(db, entryPK: pk, entryUUID: entryUUID!,
+                                       type: "multiPinMap", source: "locationPicker",
+                                       metadata: ["revision": 2, "visitsData": visits],
+                                       slim: locationSlim)
+                added.append(au)
+            }
+        }
         if !added.isEmpty { orderingAppend(db, pk, added) }
 
         // --journal keeps its existing meaning: it *moves*, replacing every membership
@@ -477,6 +623,7 @@ func cmdEdit(_ a: Args) {
     if let bm = bookmark { bits.append("bookmark=\(bm)") }
     if a.has("--clear-location") && !hasLoc { bits.append("location cleared") }
     if hasLoc { bits.append("location set") }
+    if !locations.isEmpty { bits.append("\(locations.count) locations added") }
     if !media.isEmpty { bits.append("\(media.count) media added") }
     if !removeMedia.isEmpty || a.has("--remove-all-media") { bits.append("\(removed) media removed") }
     if addLink != nil { bits.append("1 link added") }
